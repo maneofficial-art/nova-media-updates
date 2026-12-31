@@ -3,6 +3,10 @@ name: NOVA MEDIA APK download alias
 on:
   release:
     types: [published, released]
+  # Reconcile only the latest official release if the publisher used a workflow token.
+  # GitHub public runners do not incur private-repository Actions minutes.
+  schedule:
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -14,17 +18,18 @@ permissions:
   contents: write
 
 concurrency:
-  group: nova-apk-alias-${{ github.event.release.tag_name || inputs.tag }}
+  group: nova-apk-alias-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
   cancel-in-progress: false
 
 jobs:
   publish-alias:
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    if: ${{ github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - name: Verify and copy original signed APK without overwriting assets
@@ -32,6 +37,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
+          if [[ $EVENT_NAME == schedule ]]; then
+            tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          fi
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Unsupported release tag'; exit 1; }
           expected="NOVA.MEDIA.${tag#v}.-.Android.i.Android.TV.apk"
           alias_name='NOVA.MEDIA.apk'
@@ -58,6 +66,11 @@ jobs:
           source_id=$(jq -r .id <<<"$source")
           size=$(jq -r .size <<<"$source")
           digest=$(jq -r '.digest // empty' <<<"$source")
+          # Periodic reconciliations avoid re-downloading 200 MB when both server digests match.
+          if [[ $EVENT_NAME == schedule && $digest =~ ^sha256:[a-f0-9]{64}$ ]] && jq -e --arg name "$alias_name" --argjson size "$size" --arg digest "$digest" '[.assets[] | select(.name == $name)] | length == 1 and .[0].state == "uploaded" and .[0].size == $size and .[0].digest == $digest' <<<"$release" >/dev/null; then
+            echo "Latest $tag already has an identical alias ($digest)."
+            exit 0
+          fi
           gh release download "$tag" --repo "$GH_REPO" --pattern "$expected" --output "$tmp/source.apk"
           [[ $(stat -c %s "$tmp/source.apk") == "$size" ]]
           hash=$(sha256sum "$tmp/source.apk" | cut -d' ' -f1)
