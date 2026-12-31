@@ -79,8 +79,57 @@ jobs:
           [[ -n $sdk ]] || { echo 'Android SDK missing'; exit 1; }
           signer=$(find "$sdk/build-tools" -type f -name apksigner | sort -V | tail -1)
           [[ -n $signer ]] || { echo 'apksigner missing'; exit 1; }
-          certs=$("$signer" verify --print-certs "$tmp/source.apk")
-          grep -Fqx 'Signer #1 certificate SHA-256 digest: 7012765536b0b9ac4d4d6c423dd7cf396bfdadb208ec6318ddafb5291a998fbe' <<<"$certs" || { echo 'APK is not signed with the NOVA MEDIA release certificate'; exit 1; }
+          # Verify cryptographic signatures, then check the DER certificate directly.
+          # This avoids relying on apksigner's text output, which differs across versions.
+          "$signer" verify "$tmp/source.apk"
+          python3 - "$tmp/source.apk" <<'PY'
+          import hashlib, struct, sys
+          from pathlib import Path
+          
+          expected = '7012765536b0b9ac4d4d6c423dd7cf396bfdadb208ec6318ddafb5291a998fbe'
+          data = Path(sys.argv[1]).read_bytes()
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def lp(buf):
+              require(len(buf) >= 4, 'Malformed length-prefixed field')
+              n = struct.unpack_from('<I', buf)[0]
+              require(n <= len(buf) - 4, 'Malformed field size')
+              return buf[4:4+n], buf[4+n:]
+          
+          end = data.rfind(b'PK\x05\x06')
+          require(end >= 0 and end + 22 <= len(data), 'Missing ZIP directory')
+          require(end + 22 + struct.unpack_from('<H', data, end+20)[0] == len(data), 'Invalid ZIP directory')
+          cd = struct.unpack_from('<I', data, end+16)[0]
+          require(24 <= cd <= end and data[cd-16:cd] == b'APK Sig Block 42', 'Missing APK signing block')
+          size = struct.unpack_from('<Q', data, cd-24)[0]
+          start = cd - size - 8
+          require(size >= 24 and start >= 0 and struct.unpack_from('<Q', data, start)[0] == size, 'Invalid signing block')
+          offset = start + 8
+          stop = cd - 24
+          seen = set()
+          while offset < stop:
+              require(stop-offset >= 12, 'Malformed signing block pair')
+              n, scheme = struct.unpack_from('<QI', data, offset)
+              require(4 <= n <= stop-offset-8, 'Malformed signing block pair size')
+              payload = data[offset+12:offset+8+n]
+              offset += 8+n
+              if scheme not in (0x7109871a, 0xf05368c0, 0x1b93ad61):
+                  continue
+              require(scheme not in seen, 'Duplicate APK signing scheme')
+              seen.add(scheme)
+              signers, extra = lp(payload)
+              require(not extra, 'Unexpected signature scheme bytes')
+              signer_data, more_signers = lp(signers)
+              require(not more_signers, 'Multiple signers: refusing to publish')
+              signed_data, _ = lp(signer_data)
+              _, rest = lp(signed_data)
+              certs, _ = lp(rest)
+              cert, _ = lp(certs)
+              require(hashlib.sha256(cert).hexdigest() == expected, 'Unexpected NOVA MEDIA release certificate')
+          require(bool(seen) and offset == stop, 'No verified v2/v3 signing scheme found')
+          print('Verified single NOVA MEDIA signer certificate SHA-256:', expected)
+          PY
 
           # Re-read the release before touching assets; never replace an existing alias.
           check_current() {
