@@ -1,0 +1,93 @@
+name: NOVA MEDIA APK download alias
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Official release tag, e.g. v0.6.95'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nova-apk-alias-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-alias:
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Verify and copy original signed APK without overwriting assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Unsupported release tag'; exit 1; }
+          expected="NOVA.MEDIA.${tag#v}.-.Android.i.Android.TV.apk"
+          alias_name='NOVA.MEDIA.apk'
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          release_json() { gh api "repos/$GH_REPO/releases/tags/$tag"; }
+          original_assets() { jq -c '[.assets[] | select(.name | test("^NOVA[.]MEDIA[.][0-9]+[.][0-9]+[.][0-9]+[.]-[.]Android[.]i[.]Android[.]TV[.]apk$"))]'; }
+          stable() { jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null; }
+
+          # Normally assets are attached before the draft is published. Allow for a late upload.
+          for attempt in 1 2 3 4 5 6; do
+            release=$(release_json)
+            stable <<<"$release" || { echo 'Not an official release; skipping'; exit 0; }
+            originals=$(original_assets <<<"$release")
+            if [[ $(jq length <<<"$originals") == 1 ]] && jq -e --arg expected "$expected" '.[0] | .name == $expected and .state == "uploaded" and .size > 0' <<<"$originals" >/dev/null; then
+              break
+            fi
+            [[ $(jq length <<<"$originals") -le 1 ]] || { echo 'Multiple versioned APKs; refusing to choose'; exit 1; }
+            [[ $attempt != 6 ]] || { echo 'Expected versioned APK is missing or not uploaded'; exit 1; }
+            sleep 10
+          done
+          source=$(jq -c '.[0]' <<<"$originals")
+          release_id=$(jq -r .id <<<"$release")
+          source_id=$(jq -r .id <<<"$source")
+          size=$(jq -r .size <<<"$source")
+          digest=$(jq -r '.digest // empty' <<<"$source")
+          gh release download "$tag" --repo "$GH_REPO" --pattern "$expected" --output "$tmp/source.apk"
+          [[ $(stat -c %s "$tmp/source.apk") == "$size" ]]
+          hash=$(sha256sum "$tmp/source.apk" | cut -d' ' -f1)
+          [[ -z $digest || $digest == "sha256:$hash" ]] || { echo 'Original APK digest mismatch'; exit 1; }
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+          [[ -n $sdk ]] || { echo 'Android SDK missing'; exit 1; }
+          signer=$(find "$sdk/build-tools" -type f -name apksigner | sort -V | tail -1)
+          [[ -n $signer ]] || { echo 'apksigner missing'; exit 1; }
+          certs=$("$signer" verify --print-certs "$tmp/source.apk")
+          grep -Fqx 'Signer #1 certificate SHA-256 digest: 7012765536b0b9ac4d4d6c423dd7cf396bfdadb208ec6318ddafb5291a998fbe' <<<"$certs" || { echo 'APK is not signed with the NOVA MEDIA release certificate'; exit 1; }
+
+          # Re-read the release before touching assets; never replace an existing alias.
+          check_current() {
+            release=$(release_json)
+            stable <<<"$release" && jq -e --argjson id "$release_id" '.id == $id' <<<"$release" >/dev/null || { echo 'Release changed; refusing to write'; exit 1; }
+            current=$(original_assets <<<"$release")
+            jq -e --argjson asset_id "$source_id" --arg expected "$expected" --argjson size "$size" --arg digest "$digest" 'length == 1 and .[0].id == $asset_id and .[0].name == $expected and .[0].state == "uploaded" and .[0].size == $size and (.[0].digest // "") == $digest' <<<"$current" >/dev/null || { echo 'Original APK changed; refusing to write'; exit 1; }
+            aliases=$(jq -c --arg name "$alias_name" '[.assets[] | select(.name == $name)]' <<<"$release")
+          }
+          check_current
+          if [[ $(jq length <<<"$aliases") == 0 ]]; then
+            cp -- "$tmp/source.apk" "$tmp/$alias_name"
+            # No --clobber: another publisher winning the race is safe only if its copy is identical.
+            if ! gh release upload "$tag" "$tmp/$alias_name" --repo "$GH_REPO"; then
+              echo 'Upload did not succeed directly; checking for a concurrent identical upload.'
+            fi
+          fi
+          check_current
+          jq -e --argjson size "$size" --arg hash "sha256:$hash" 'length == 1 and .[0].state == "uploaded" and .[0].size == $size and ((.[0].digest // $hash) == $hash)' <<<"$aliases" >/dev/null || { echo 'Alias missing or differs from original; existing assets left untouched'; exit 1; }
+          gh release download "$tag" --repo "$GH_REPO" --pattern "$alias_name" --output "$tmp/check.apk"
+          cmp -- "$tmp/source.apk" "$tmp/check.apk" || { echo 'Alias bytes differ; existing assets left untouched'; exit 1; }
+          echo "Verified $tag: $alias_name is a byte-identical copy ($size bytes, SHA-256 $hash)."
+          echo "Original remains: $expected"
